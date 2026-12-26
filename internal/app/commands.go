@@ -68,7 +68,10 @@ func (a *App) tunStatus(ctx context.Context) (bool, error) {
 
 // tunOn 开启 TUN 模式，重新生成运行配置并启动服务。
 func (a *App) tunOn(ctx context.Context) error {
-	// 先停止普通服务，再写入 TUN 配置。
+	// 先确认提权可用，避免停掉现有服务后才发现无法启动。
+	if err := a.Service.SudoCheck(ctx); err != nil {
+		return err
+	}
 	active, err := a.tunStatus(ctx)
 	if err != nil {
 		return err
@@ -79,52 +82,80 @@ func (a *App) tunOn(ctx context.Context) error {
 	if err := a.Service.Stop(ctx); err != nil {
 		return err
 	}
-	if err := config.SetBoolPath(a.Paths.MixinConfig, []string{"tun", "enable"}, true); err != nil {
+	if err := a.startTun(ctx); err != nil {
+		// TUN 启动失败时回退到普通代理模式，避免整台机器失去出口。
+		if rollbackErr := a.rollbackTun(ctx); rollbackErr != nil {
+			return fmt.Errorf("%w；回退普通模式失败：%v", err, rollbackErr)
+		}
 		return err
 	}
-	if err := config.Merge(ctx, a.Paths, a.KernelPath); err != nil {
+	a.Printer.OK("Tun 模式已开启")
+	return nil
+}
+
+// startTun 写入 TUN 开关并启动提权内核，必要时关闭 auto-redirect 重试。
+func (a *App) startTun(ctx context.Context) error {
+	if err := a.setTunEnabled(ctx, true); err != nil {
 		return err
 	}
 	if err := a.Service.SudoStart(ctx); err != nil {
 		return fmt.Errorf("start tun service: %w", err)
 	}
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	<-timer.C
-	active, err = a.tunStatus(ctx)
+	active, err := a.waitTun(ctx)
+	if err != nil || active {
+		return err
+	}
+	if a.Kernel != "mihomo" {
+		return fmt.Errorf("tun 模式开启失败，请检查代理内核日志")
+	}
+	// mihomo 首次启用失败时，关闭 auto-redirect 后重试。
+	if err := config.SetBoolPath(a.Paths.MixinConfig, []string{"tun", "auto-redirect"}, false); err != nil {
+		return err
+	}
+	if err := config.Merge(ctx, a.Paths, a.KernelPath); err != nil {
+		return err
+	}
+	if err := a.Service.SudoStop(ctx); err != nil {
+		return err
+	}
+	if err := a.Service.SudoStart(ctx); err != nil {
+		return fmt.Errorf("start tun service: %w", err)
+	}
+	active, err = a.waitTun(ctx)
 	if err != nil {
 		return err
 	}
-	if active {
-		a.Printer.OK("Tun 模式已开启")
-		return nil
+	if !active {
+		return fmt.Errorf("tun 模式开启失败，请检查代理内核日志")
 	}
-	if a.Kernel == "mihomo" {
-		// mihomo 首次启用失败时，关闭 auto-redirect 后重试。
-		if err := config.SetBoolPath(a.Paths.MixinConfig, []string{"tun", "auto-redirect"}, false); err != nil {
-			return err
-		}
-		if err := config.Merge(ctx, a.Paths, a.KernelPath); err != nil {
-			return err
-		}
-		if err := a.Service.SudoStop(ctx); err != nil {
-			return err
-		}
-		if err := a.Service.SudoStart(ctx); err != nil {
-			return err
-		}
-		timer.Reset(time.Second)
-		<-timer.C
-		active, err = a.tunStatus(ctx)
-		if err != nil {
-			return err
-		}
-		if active {
-			a.Printer.OK("Tun 模式已开启")
-			return nil
-		}
+	return nil
+}
+
+// waitTun 等待内核创建 TUN 设备后返回当前 TUN 状态。
+func (a *App) waitTun(ctx context.Context) (bool, error) {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	<-timer.C
+	return a.tunStatus(ctx)
+}
+
+// setTunEnabled 在 Mixin 中写入 TUN 开关并重新生成运行配置。
+func (a *App) setTunEnabled(ctx context.Context, enabled bool) error {
+	if err := config.SetBoolPath(a.Paths.MixinConfig, []string{"tun", "enable"}, enabled); err != nil {
+		return err
 	}
-	return fmt.Errorf("tun 模式开启失败，请检查代理内核日志")
+	return config.Merge(ctx, a.Paths, a.KernelPath)
+}
+
+// rollbackTun 停止提权内核并恢复到未开启 TUN 的普通代理服务。
+func (a *App) rollbackTun(ctx context.Context) error {
+	if err := a.Service.SudoStop(ctx); err != nil {
+		return err
+	}
+	if err := a.setTunEnabled(ctx, false); err != nil {
+		return err
+	}
+	return a.Service.Start(ctx)
 }
 
 // tunOff 关闭 TUN 模式，并恢复普通代理服务。
@@ -146,10 +177,7 @@ func (a *App) tunOff(ctx context.Context) error {
 	if serviceActive {
 		return fmt.Errorf("tun 模式关闭失败")
 	}
-	if err := config.SetBoolPath(a.Paths.MixinConfig, []string{"tun", "enable"}, false); err != nil {
-		return err
-	}
-	if err := config.Merge(ctx, a.Paths, a.KernelPath); err != nil {
+	if err := a.setTunEnabled(ctx, false); err != nil {
 		return err
 	}
 	if err := a.Service.Start(ctx); err != nil {
