@@ -182,20 +182,63 @@ func (m *Manager) SudoStart(ctx context.Context) error {
 		return fmt.Errorf("open service log: %w", err)
 	}
 	defer logFile.Close()
+	before := int64(0)
+	if info, statErr := logFile.Stat(); statErr == nil {
+		before = info.Size()
+	}
+	// 标准输出与错误直接写文件，os/exec 不会建管道，Run 就不会被
+	// 继承了管道写端的提权内核拖住。
+	// 标准输入保留终端，sudo 才能命中同一终端的免密凭据；
+	// 内核进程由 setsid 放入新会话，与终端脱钩。
 	command := exec.CommandContext(
 		ctx,
 		"sudo",
-		"nohup",
+		"-n",
+		"setsid",
+		"-f",
 		m.KernelPath,
 		"-d",
 		m.Paths.Resources,
 		"-f",
 		m.Paths.RuntimeConfig,
 	)
+	command.Stdin = os.Stdin
 	command.Stdout = logFile
 	command.Stderr = logFile
-	if err := command.Start(); err != nil {
+	if err := command.Run(); err != nil {
+		message := logTail(m.LogPath, before)
+		if message != "" {
+			return fmt.Errorf("start privileged service: %w: %s", err, message)
+		}
 		return fmt.Errorf("start privileged service: %w", err)
+	}
+	return nil
+}
+
+// logTail 返回日志文件从 offset 开始新增的内容。
+func logTail(path string, offset int64) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// SudoCheck 确认提权可以免密完成，不中断已运行的服务。
+func (m *Manager) SudoCheck(ctx context.Context) error {
+	if os.Geteuid() == 0 {
+		return nil
+	}
+	if err := exec.CommandContext(ctx, "sudo", "-n", "true").Run(); err != nil {
+		return fmt.Errorf("提权不可用，请先执行 sudo -v 缓存凭据: %w", err)
 	}
 	return nil
 }
@@ -221,7 +264,7 @@ func (m *Manager) SudoStop(ctx context.Context) error {
 	if os.Geteuid() == 0 {
 		return m.Stop(ctx)
 	}
-	if err := exec.CommandContext(ctx, "sudo", "pkill", "-TERM", "-x", m.Kernel).Run(); err != nil {
+	if err := exec.CommandContext(ctx, "sudo", "-n", "pkill", "-TERM", "-x", m.Kernel).Run(); err != nil {
 		if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 1 {
 			return fmt.Errorf("stop privileged service: %w", err)
 		}
@@ -229,7 +272,7 @@ func (m *Manager) SudoStop(ctx context.Context) error {
 	timer := time.NewTimer(200 * time.Millisecond)
 	defer timer.Stop()
 	<-timer.C
-	if err := exec.CommandContext(ctx, "sudo", "pkill", "-KILL", "-x", m.Kernel).Run(); err != nil {
+	if err := exec.CommandContext(ctx, "sudo", "-n", "pkill", "-KILL", "-x", m.Kernel).Run(); err != nil {
 		if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 1 {
 			return fmt.Errorf("force stop privileged service: %w", err)
 		}
