@@ -74,43 +74,27 @@ func SetBool(path, key string, value bool) error {
 
 // SetBoolPath 按嵌套映射键更新布尔值。
 func SetBoolPath(path string, keys []string, value bool) error {
-	if len(keys) == 0 {
-		return fmt.Errorf("configuration path is empty")
-	}
-	node, err := readNode(path)
-	if err != nil {
-		return fmt.Errorf("read configuration: %w", err)
-	}
-	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("configuration root is not a mapping")
-	}
-	for _, key := range keys[:len(keys)-1] {
-		child := mappingValue(node, key)
-		if child == nil {
-			child = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			setMappingValue(node, key, child)
-		}
-		node = child
-		if node.Kind != yaml.MappingNode {
-			return fmt.Errorf("configuration path %q is not a mapping", key)
-		}
-	}
-	setMappingValue(node, keys[len(keys)-1], &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(value)})
-	return writeNode(path, node)
+	return setPathScalar(path, keys, "!!bool", strconv.FormatBool(value))
 }
 
 // SetInt 按嵌套映射键更新整数值。
 func SetInt(path string, keys []string, value int) error {
+	return setPathScalar(path, keys, "!!int", strconv.Itoa(value))
+}
+
+// setPathScalar 按嵌套映射键写入标量值，文档其余部分保持原样。
+func setPathScalar(path string, keys []string, tag, value string) error {
 	if len(keys) == 0 {
 		return fmt.Errorf("configuration path is empty")
 	}
-	node, err := readNode(path)
+	root, err := readNode(path)
 	if err != nil {
 		return fmt.Errorf("read configuration: %w", err)
 	}
-	if node.Kind != yaml.MappingNode {
+	if root.Kind != yaml.MappingNode {
 		return fmt.Errorf("configuration root is not a mapping")
 	}
+	node := root
 	for _, key := range keys[:len(keys)-1] {
 		child := mappingValue(node, key)
 		if child == nil {
@@ -122,8 +106,8 @@ func SetInt(path string, keys []string, value int) error {
 			return fmt.Errorf("configuration path %q is not a mapping", key)
 		}
 	}
-	setMappingValue(node, keys[len(keys)-1], &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(value)})
-	return writeNode(path, node)
+	setMappingValue(node, keys[len(keys)-1], &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value})
+	return writeNode(path, root)
 }
 
 // Read 读取一个 YAML 文档根节点。
