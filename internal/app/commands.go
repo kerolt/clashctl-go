@@ -3,17 +3,19 @@ package app
 import (
 	"bufio"
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kerolt/clashctl-go/internal/assets"
 	"github.com/kerolt/clashctl-go/internal/config"
 	"github.com/kerolt/clashctl-go/internal/process"
 	"github.com/kerolt/clashctl-go/internal/subscription"
@@ -419,77 +421,139 @@ func (a *App) log(ctx context.Context, args []string) error {
 	return a.Service.Log(ctx, a.Printer.Out, args...)
 }
 
-// upgrade 通过本地控制接口请求内核升级。
+// upgradeOptions 保存内核升级命令的输入参数。
+type upgradeOptions struct {
+	channel string
+	version string
+	ghProxy string
+	verbose bool
+}
+
+// upgrade 下载 mihomo 压缩包并原子替换当前内核，不依赖内核自身的升级接口。
 func (a *App) upgrade(ctx context.Context, args []string) error {
-	channel := ""
-	verbose := false
-	for _, arg := range args {
-		switch arg {
-		case "-v", "--verbose":
-			verbose = true
-		case "-r", "--release":
-			channel = "release"
-		case "-a", "--alpha":
-			channel = "alpha"
-		case "-h", "--help":
-			fmt.Fprintln(a.Printer.Out, "Usage:\n  clashctl upgrade [OPTIONS]")
+	options, err := a.parseUpgradeArgs(args)
+	if err != nil {
+		if err == flag.ErrHelp {
 			return nil
 		}
+		return err
 	}
-	extIP, extPort, err := a.externalAddress(ctx)
+
+	client := assets.NewClient(defaultDownloadTimeout)
+	arch := assets.Architecture()
+	level := ""
+	if arch == "amd64" {
+		cpuFlags, err := assets.CPUFlags()
+		if err != nil {
+			return err
+		}
+		level = assets.Amd64Level(cpuFlags)
+	}
+
+	version := options.version
+	if version == "" {
+		if options.channel == assets.KernelAlphaChannel {
+			latest, err := assets.LatestAlphaVersion(ctx, client, options.ghProxy)
+			if err != nil {
+				return fmt.Errorf("获取 mihomo alpha 版本失败: %w", err)
+			}
+			version = latest
+		} else {
+			latest, err := assets.ResolveLatestTag(ctx, client, assets.KernelRepository)
+			if err != nil {
+				return fmt.Errorf("获取 mihomo 版本失败，可用 --version 指定: %w", err)
+			}
+			version = latest
+		}
+	}
+
+	address, err := assets.KernelPackageURL(arch, level, version, options.channel)
 	if err != nil {
 		return err
 	}
+	proxied := assets.WithProxy(options.ghProxy, address)
+
 	active, err := a.Service.IsActive(ctx)
 	if err != nil {
 		return err
 	}
-	if !active {
-		if err := a.Service.Start(ctx); err != nil {
+
+	target := a.Paths.KernelPath
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return fmt.Errorf("创建内核目录: %w", err)
+	}
+	archive, err := os.CreateTemp(filepath.Dir(target), ".mihomo-upgrade-*.gz")
+	if err != nil {
+		return fmt.Errorf("创建临时文件: %w", err)
+	}
+	archivePath := archive.Name()
+	if err := archive.Close(); err != nil {
+		os.Remove(archivePath)
+		return fmt.Errorf("关闭临时文件: %w", err)
+	}
+	defer os.Remove(archivePath)
+
+	a.Printer.OKWithEmoji("⏳", "正在下载 mihomo "+version+"...")
+	a.Printer.OKWithEmoji("🌐", proxied)
+	if err := assets.Download(ctx, client, proxied, archivePath, "clashctl"); err != nil {
+		return err
+	}
+	if err := assets.ValidateGzip(archivePath); err != nil {
+		return err
+	}
+
+	executable := archivePath + ".bin"
+	defer os.Remove(executable)
+	if err := assets.ExtractGzip(archivePath, executable); err != nil {
+		return err
+	}
+	if err := os.Rename(executable, target); err != nil {
+		return fmt.Errorf("替换内核 %s: %w", target, err)
+	}
+	a.Printer.OKWithEmoji("🎉", "mihomo 已更新到 "+version)
+
+	if active {
+		if err := a.Service.Restart(ctx); err != nil {
 			return err
 		}
+		a.Printer.OK("服务已重启")
 	}
-	a.Printer.OKWithEmoji("⏳", "请求内核升级...")
-	var followCancel context.CancelFunc
-	if verbose {
-		followContext, cancel := context.WithCancel(ctx)
-		followCancel = cancel
-		go func() {
-			_ = a.Service.FollowLog(followContext, a.Printer.Out)
-		}()
+	if options.verbose {
+		return a.Service.FollowLog(ctx, a.Printer.Out)
 	}
-	if followCancel != nil {
-		defer followCancel()
+	return nil
+}
+
+// parseUpgradeArgs 解析内核升级参数。
+func (a *App) parseUpgradeArgs(args []string) (upgradeOptions, error) {
+	options := upgradeOptions{channel: assets.KernelReleaseChannel}
+
+	flags := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	flags.SetOutput(a.Printer.Err)
+
+	var release, alpha bool
+	flags.BoolVar(&release, "r", false, "使用稳定版通道")
+	flags.BoolVar(&release, "release", false, "使用稳定版通道")
+	flags.BoolVar(&alpha, "a", false, "使用 alpha 通道")
+	flags.BoolVar(&alpha, "alpha", false, "使用 alpha 通道")
+	flags.StringVar(&options.version, "version", "", "mihomo 版本号")
+	flags.StringVar(&options.ghProxy, "gh-proxy", "", "Github 加速前缀")
+	flags.BoolVar(&options.verbose, "v", false, "升级后跟随服务日志")
+	flags.BoolVar(&options.verbose, "verbose", false, "升级后跟随服务日志")
+
+	if err := flags.Parse(args); err != nil {
+		return upgradeOptions{}, err
 	}
-	secret, err := config.Value(a.Paths.RuntimeConfig, "secret")
-	if err != nil {
-		return err
+	if flags.NArg() != 0 {
+		return upgradeOptions{}, fmt.Errorf("无法识别的 upgrade 参数：%s", flags.Arg(0))
 	}
-	endpoint := fmt.Sprintf("http://%s:%d/upgrade?channel=%s", extIP, extPort, url.QueryEscape(channel))
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return err
+	if release && alpha {
+		return upgradeOptions{}, fmt.Errorf("release 与 alpha 通道不能同时使用")
 	}
-	request.Header.Set("Authorization", "Bearer "+secret)
-	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
-	if err != nil {
-		return fmt.Errorf("request kernel upgrade: %w", err)
+	if alpha {
+		options.channel = assets.KernelAlphaChannel
 	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		return err
-	}
-	text := string(body)
-	if strings.Contains(text, `"status":"ok"`) {
-		a.Printer.OK("内核升级成功")
-		return nil
-	}
-	if strings.Contains(text, "already using latest version") {
-		a.Printer.OK("已是最新版本")
-		return nil
-	}
-	return fmt.Errorf("内核升级失败，请检查网络或稍后重试")
+	return options, nil
 }
 
 // sub 分发订阅管理子命令。

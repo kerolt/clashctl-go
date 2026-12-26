@@ -50,20 +50,103 @@ func TestWithProxy(t *testing.T) {
 
 // TestKernelURL 核验内核下载地址。
 func TestKernelURL(t *testing.T) {
-	got, err := KernelURL("mihomo", "amd64", "v3", "v3-v1.19.25")
-	if err != nil {
-		t.Fatalf("KernelURL() error = %v", err)
-	}
-	want := "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.25/mihomo-linux-amd64-v3-v1.19.25.gz"
-	if got != want {
-		t.Fatalf("KernelURL() = %q, want %q", got, want)
+	tests := []struct {
+		name    string
+		kernel  string
+		arch    string
+		level   string
+		version string
+		want    string
+		wantErr bool
+	}{
+		{
+			name:    "amd64 with level",
+			kernel:  "mihomo",
+			arch:    "amd64",
+			level:   "v3",
+			version: "v1.19.25",
+			want:    "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.25/mihomo-linux-amd64-v3-v1.19.25.gz",
+		},
+		{
+			name:    "arm64 without level",
+			kernel:  "mihomo",
+			arch:    "arm64",
+			version: "v1.19.25",
+			want:    "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.25/mihomo-linux-arm64-v1.19.25.gz",
+		},
+		{
+			name:    "386 without level",
+			kernel:  "mihomo",
+			arch:    "386",
+			version: "v1.19.25",
+			want:    "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.25/mihomo-linux-386-v1.19.25.gz",
+		},
+		{
+			name:    "arm without level",
+			kernel:  "mihomo",
+			arch:    "arm",
+			version: "v1.19.25",
+			want:    "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.25/mihomo-linux-armv7-v1.19.25.gz",
+		},
+		{
+			name:    "unsupported kernel",
+			kernel:  "clash",
+			arch:    "amd64",
+			level:   "v1",
+			version: "v1.19.25",
+			wantErr: true,
+		},
+		{
+			name:    "unsupported arch",
+			kernel:  "mihomo",
+			arch:    "riscv64",
+			version: "v1.19.25",
+			wantErr: true,
+		},
+		{
+			name:    "missing version",
+			kernel:  "mihomo",
+			arch:    "amd64",
+			level:   "v1",
+			wantErr: true,
+		},
+		{
+			name:    "amd64 without level",
+			kernel:  "mihomo",
+			arch:    "amd64",
+			version: "v1.19.25",
+			wantErr: true,
+		},
 	}
 
-	if _, err := KernelURL("clash", "amd64", "v1", "v1-v1.19.25"); err == nil {
-		t.Fatal("KernelURL() error = nil for unsupported kernel")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := KernelURL(tt.kernel, tt.arch, tt.level, tt.version)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("KernelURL() error = nil for invalid input")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("KernelURL() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("KernelURL() = %q, want %q", got, tt.want)
+			}
+		})
 	}
-	if _, err := KernelURL("mihomo", "riscv64", "v1", "v1-v1.19.25"); err == nil {
-		t.Fatal("KernelURL() error = nil for unsupported arch")
+}
+
+// TestKernelPackageURLAlpha 核验 alpha 通道的下载地址。
+func TestKernelPackageURLAlpha(t *testing.T) {
+	got, err := KernelPackageURL("amd64", "v3", "alpha-2b3e4c1", KernelAlphaChannel)
+	if err != nil {
+		t.Fatalf("KernelPackageURL() error = %v", err)
+	}
+	want := "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-amd64-v3-alpha-2b3e4c1.gz"
+	if got != want {
+		t.Fatalf("KernelPackageURL() = %q, want %q", got, want)
 	}
 }
 
@@ -154,6 +237,18 @@ func TestExtractZipRejectsEscape(t *testing.T) {
 
 	if err := ExtractZip(source, filepath.Join(dir, "resources")); err == nil {
 		t.Fatal("ExtractZip() error = nil for escaping path")
+	}
+}
+
+// TestNewClientUsesProxyEnvironment 核验下载客户端遵循环境代理设置。
+func TestNewClientUsesProxyEnvironment(t *testing.T) {
+	client := NewClient(time.Second)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("NewClient() transport is not *http.Transport")
+	}
+	if transport.Proxy == nil {
+		t.Fatal("NewClient() transport does not use the proxy environment")
 	}
 }
 

@@ -19,15 +19,20 @@ import (
 )
 
 const (
-	KernelRepository = "MetaCubeX/mihomo"
-	latestReleaseAPI = "https://api.github.com/repos/%s/releases/latest"
+	KernelRepository     = "MetaCubeX/mihomo"
+	KernelReleaseChannel = "release"
+	KernelAlphaChannel   = "alpha"
+	alphaReleaseTag      = "Prerelease-Alpha"
+	latestReleaseAPI     = "https://api.github.com/repos/%s/releases/latest"
+	releaseDownloadURL   = "https://github.com/%s/releases/download/%s/"
 )
 
-// NewClient 构造安装阶段使用的 HTTP 客户端，允许不校验证书以适配自建下载代理。
+// NewClient 构造安装阶段使用的 HTTP 客户端，遵循环境中的代理设置。
 func NewClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
+			Proxy:           http.ProxyFromEnvironment,
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
@@ -120,38 +125,80 @@ func ResolveLatestTag(ctx context.Context, client *http.Client, repository strin
 	return payload.TagName, nil
 }
 
-// KernelURL 返回 mihomo 压缩包的下载地址。
+// KernelURL 返回 mihomo 稳定版压缩包的下载地址。
 func KernelURL(kernel, arch, level, version string) (string, error) {
 	if kernel != "mihomo" {
 		return "", fmt.Errorf("不支持的内核：%s", kernel)
 	}
+	return KernelPackageURL(arch, level, version, KernelReleaseChannel)
+}
+
+// KernelPackageURL 返回指定通道的 mihomo 压缩包下载地址。
+func KernelPackageURL(arch, level, version, channel string) (string, error) {
 	if version == "" {
 		return "", fmt.Errorf("缺少 mihomo 版本号")
 	}
 
+	name, err := kernelPackageName(arch, level)
+	if err != nil {
+		return "", err
+	}
+
+	tag := version
+	if channel == KernelAlphaChannel {
+		tag = alphaReleaseTag
+	}
+	return fmt.Sprintf(releaseDownloadURL, KernelRepository, tag) + name + "-" + version + ".gz", nil
+}
+
+func kernelPackageName(arch, level string) (string, error) {
 	switch arch {
 	case "amd64":
-		return mihomoURL("amd64", level, version), nil
+		if level == "" {
+			return "", fmt.Errorf("amd64 缺少指令集版本")
+		}
+		return "mihomo-linux-amd64-" + level, nil
 	case "arm64":
-		return mihomoURL("arm64", level, version), nil
+		return "mihomo-linux-arm64", nil
 	case "386":
-		return mihomoURL("386", level, version), nil
+		return "mihomo-linux-386", nil
 	case "arm":
-		return mihomoURL("armv7", level, version), nil
+		return "mihomo-linux-armv7", nil
 	}
 	return "", fmt.Errorf("mihomo 暂不支持架构 %s", arch)
 }
 
-func mihomoURL(arch, level, version string) string {
-	tag := strings.TrimPrefix(version, level+"-")
-	return fmt.Sprintf(
-		"https://github.com/%s/releases/download/%s/mihomo-linux-%s-%s-%s.gz",
-		KernelRepository,
-		tag,
-		arch,
-		level,
-		tag,
+// LatestAlphaVersion 查询 mihomo alpha 通道的当前版本号。
+func LatestAlphaVersion(ctx context.Context, client *http.Client, proxyPrefix string) (string, error) {
+	address := WithProxy(
+		proxyPrefix,
+		fmt.Sprintf(releaseDownloadURL, KernelRepository, alphaReleaseTag)+"version.txt",
 	)
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return "", fmt.Errorf("create alpha version request: %w", err)
+	}
+
+	response, err := client.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("query alpha version: %w", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", fmt.Errorf("query alpha version: http status %s", response.Status)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, 256))
+	if err != nil {
+		return "", fmt.Errorf("read alpha version: %w", err)
+	}
+	version := strings.TrimSpace(string(body))
+	if version == "" {
+		return "", fmt.Errorf("mihomo alpha 通道返回空版本号")
+	}
+	return version, nil
 }
 
 // SubconverterURL 返回 subconverter 压缩包的下载地址。

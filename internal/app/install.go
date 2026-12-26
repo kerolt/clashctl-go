@@ -352,9 +352,6 @@ func (a *App) prepareKernel(
 		a.Printer.OKWithEmoji("🏷️", "mihomo → "+latest)
 		version = latest
 	}
-	if version != "" && level != "" {
-		version = level + "-" + version
-	}
 
 	address, err := assets.KernelURL(options.Kernel, region.architecture, level, version)
 	if err != nil {
